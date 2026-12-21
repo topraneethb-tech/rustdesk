@@ -1,0 +1,13 @@
+{
+  "_comment": "v1: one build, both ends, pure remote control. No server of our own yet, so this brokers through RustDesk's PUBLIC servers -- fine to prove the build works, never for a customer's machine. When the relay exists: clear public_relay_ack, fill server_host and server_key from server/setup.sh, and rebuild.",
+  "app_name": "BubbleConnect",
+  "exe_name": "bubbleconnect",
+  "company": "YOUR COMPANY PVT LTD",
+  "copyright": "Copyright © 2026 Brite Bridge Solutions PVT LTD. All rights reserved.",
+  "description": "BubbleConnect Remote Support",
+  "bundle_id": "com.bubblepos.bubbleconnect",
+  "profile": "basic",
+  "server_host": "",
+  "server_key": "",
+  "public_relay_ack": true
+}
