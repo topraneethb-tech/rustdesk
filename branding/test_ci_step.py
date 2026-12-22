@@ -43,6 +43,26 @@ def job(name, extra_matrix=""):
 """
 
 
+ANCHOR_STEPS = """      - name: Verify Windows Flutter version
+        run: |
+          $reportedVersion = (& ".\\rustdesk\\rustdesk.exe" --version | Out-String).Trim()
+      - name: Build template packer
+        run: |
+          python3 ./generate.py -f ../../rustdesk/ -e rustdesk.exe -l 11 -t x --exclude-exe
+      - name: Build self-extracted executable
+        run: |
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+      - name: Build msi
+        run: |
+          python preprocess.py --arp -d ../../rustdesk
+          nuget restore msi.sln
+      - name: Build pre-built MSI template
+        run: |
+          mv ./rustdesk-msi-template/rustdesk.exe ./rustdesk-msi-template/RDAPPNAM.exe
+          python preprocess.py --arp --template --revision-version 0 -d ../../rustdesk-msi-template --app-name RDAPPNAM
+"""
+
+
 INTEL = """          - {
               target: x86_64-apple-darwin,
               os: macos-15-intel,
@@ -62,8 +82,12 @@ WIN = """          - {
 """
 
 FULL = ("on: workflow_call\njobs:\n"
-        + job("build-for-windows-flutter", WIN)
+        + job("build-for-windows-flutter", WIN) + ANCHOR_STEPS
         + job("build-for-macOS", INTEL + ARM))
+
+import json
+BRAND = json.loads((KIT / "brand.v1.json").read_text())
+APP, EXE = BRAND["app_name"], BRAND["exe_name"]
 
 results = []
 
@@ -97,6 +121,14 @@ ok("6 windows matrix untouched", "x86_64-pc-windows-msvc" in text)
 mac = text[text.index("  build-for-macOS:"):]
 ok("7 unzip sits above branding", mac.index(mod.UNZIP_NAME) < mac.index(mod.STEP_NAME))
 ok("8 branding sits above Install flutter", mac.index(mod.STEP_NAME) < mac.index("Install flutter"))
+ok("8a self-extract startup exe rewritten",
+   f"-o . -e ../../rustdesk/{EXE}.exe" in text)
+ok("8b msi gets the app name", f"-d ../../rustdesk --app-name {APP}\n" in text)
+ok("8c msi template mv rewritten", f"mv ./rustdesk-msi-template/{EXE}.exe" in text)
+ok("8d template packer exe rewritten", f"-e {EXE}.exe -l 11" in text)
+ok("8e version check exe rewritten", f'.\\rustdesk\\{EXE}.exe" --version' in text)
+ok("8f RDAPPNAM template app-name left alone", "--app-name RDAPPNAM" in text)
+ok("8g no bare rustdesk.exe left", "rustdesk.exe" not in text)
 
 # --- idempotency ----------------------------------------------------------
 before = wf.read_text()
@@ -136,6 +168,28 @@ for name, src, expect in cases:
     code, out = run(mod)
     ok(name, code == 1 and expect in out and wf.read_text() == before)
 
+# --- refusals on the replacement anchors ---------------------------------
+mod, wf = load(FULL.replace("python preprocess.py --arp -d ../../rustdesk\n", "python preprocess.py --arp -d ../../dist\n"))
+before = wf.read_text()
+code, out = run(mod)
+ok("20 refuses a moved msi anchor",
+   code == 1 and "msi app name: expected the anchor once, found 0" in out
+   and wf.read_text() == before)
+
+dup = FULL.replace("          python preprocess.py --arp -d ../../rustdesk\n",
+                   "          python preprocess.py --arp -d ../../rustdesk\n"
+                   "          python preprocess.py --arp -d ../../rustdesk\n")
+mod, wf = load(dup)
+before = wf.read_text()
+code, out = run(mod)
+ok("21 refuses a duplicated msi anchor",
+   code == 1 and "found 2" in out and wf.read_text() == before)
+
+mod, wf = load(FULL.replace("-o . -e ../../rustdesk/rustdesk.exe", "-o . -e ../../rustdesk/app.exe"))
+code, out = run(mod)
+ok("22 one moved anchor blocks every other edit too",
+   code == 1 and mod.STEP_NAME not in wf.read_text() and "x86_64-apple-darwin" in wf.read_text())
+
 # --- a refusal must not half-apply ---------------------------------------
 mod, wf = load("on: workflow_call\njobs:\n" + job("build-for-windows-flutter", WIN)
                + job("build-for-macOS", INTEL))
@@ -143,14 +197,22 @@ code, out = run(mod)
 ok("18 a refusal leaves the Windows job alone too", mod.STEP_NAME not in wf.read_text())
 
 # --- the Intel entry's own lines, and only those -------------------------
+# Pure deletions only. The five replacements show up as 'replace' blocks, which
+# are a different thing: this asserts nothing is silently dropped on the way.
+import difflib
 mod, wf = load(FULL)
-before = wf.read_text().splitlines()
+before = wf.read_text().splitlines(keepends=True)
 run(mod)
-after = wf.read_text().splitlines()
-gone = [ln for ln in before if ln not in after]
-ok("19 removes only the Intel entry's lines",
-   all(("x86_64-apple-darwin" in ln or "macos-15-intel" in ln or "x86_64," in ln
-        or ln.strip() in ("- {", "}")) for ln in gone))
+after = wf.read_text().splitlines(keepends=True)
+deleted = []
+for tag, i1, i2, _, _ in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+    if tag == "delete":
+        deleted.append(before[i1:i2])
+ok("19 the only deletion is the Intel entry",
+   len(deleted) == 1
+   and deleted[0][0].strip() == "- {" and deleted[0][-1].strip() == "}"
+   and any("x86_64-apple-darwin" in ln for ln in deleted[0])
+   and not any("aarch64" in ln for ln in deleted[0]))
 
 width = max(len(n) for n, _ in results)
 print()

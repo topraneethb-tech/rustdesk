@@ -21,6 +21,7 @@ matrix entry cannot be found, NOTHING is written and the reason is named.
 Running it twice is a no-op.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -53,6 +54,59 @@ UNZIP_NAME = "Install unzip (Windows runners no longer ship it)"
 DROP_JOB = "build-for-macOS"
 DROP_TARGET = "x86_64-apple-darwin"
 KEEP_TARGET = "aarch64-apple-darwin"
+
+# Upstream's workflow names the executable in five places that apply_branding.py
+# never sees, because they live in the workflow rather than in the source it
+# patches. Three of them break a branded build, and the first of those breaks it
+# SILENTLY:
+#
+#   generate.py -e ...      the self-extracting installer records a startup path
+#                           and never checks it exists, so the step goes green
+#                           and produces an installer that extracts, launches
+#                           nothing, and leaves no clue why
+#   preprocess.py --arp     defaults --app-name to RustDesk, looks for
+#                           RustDesk.exe in the dist, exits when it is not
+#                           there -- and PowerShell carries on, so the failure
+#                           surfaces as msbuild reporting dozens of undefined
+#                           '$(var.Product)' instead
+#   rustdesk-msi-template   mv of a file that no longer has that name
+#
+# The last two are only reached when signing secrets are set, but a wrong line
+# left in place for later is a trap, so they are fixed too.
+def replacements(app, exe):
+    return [
+        ("self-extracting installer's startup exe",
+         "python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe",
+         f"python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/{exe}.exe"),
+        ("msi app name",
+         "python preprocess.py --arp -d ../../rustdesk\n",
+         f"python preprocess.py --arp -d ../../rustdesk --app-name {app}\n"),
+        ("msi template exe",
+         "mv ./rustdesk-msi-template/rustdesk.exe ./rustdesk-msi-template/RDAPPNAM.exe",
+         f"mv ./rustdesk-msi-template/{exe}.exe ./rustdesk-msi-template/RDAPPNAM.exe"),
+        ("template packer exe",
+         "python3 ./generate.py -f ../../rustdesk/ -e rustdesk.exe -l 11",
+         f"python3 ./generate.py -f ../../rustdesk/ -e {exe}.exe -l 11"),
+        ("version-check exe",
+         '& ".\\rustdesk\\rustdesk.exe" --version',
+         f'& ".\\rustdesk\\{exe}.exe" --version'),
+    ]
+
+
+def plan_text(text, app, exe, problems, already):
+    """Whole-file replacements. Each anchor must appear exactly once."""
+    reps = []
+    for label, old, new in replacements(app, exe):
+        if old not in text and new in text:
+            already.append(f"workflow: {label} already fixed")
+            continue
+        n = text.count(old)
+        if n != 1:
+            problems.append(f"workflow: {label}: expected the anchor once, found {n}")
+            continue
+        reps.append((old, new, f"workflow: {label}"))
+    return reps
+
 
 # Each step is tracked on its own. A workflow that already has one but not the
 # other -- which is exactly what a fork looks like after the branding step
@@ -104,9 +158,9 @@ def plan_steps(lines, problems, already):
         has_unzip = any(UNZIP_NAME in ln for ln in body)
         has_brand = any(STEP_NAME in ln for ln in body)
         if has_unzip:
-            already.append(f"{job}: unzip")
+            already.append(f"{job}: unzip already there")
         if has_brand:
-            already.append(f"{job}: branding")
+            already.append(f"{job}: branding already there")
         if has_unzip and has_brand:
             continue
 
@@ -154,7 +208,7 @@ def plan_drop(lines, problems, already):
         if not any(f"target: {KEEP_TARGET}," == ln.strip() for ln in body):
             problems.append(f"{DROP_JOB}: neither {DROP_TARGET} nor {KEEP_TARGET} in the matrix")
             return []
-        already.append(f"{DROP_JOB}: Intel target")
+        already.append(f"{DROP_JOB}: Intel target already gone")
         return []
     if len(hits) > 1:
         problems.append(f"{DROP_JOB}: {DROP_TARGET} appears {len(hits)} times, expected once")
@@ -181,13 +235,41 @@ def plan_drop(lines, problems, already):
     return [(start + o, start + c + 1, "", f"{DROP_JOB}: Intel matrix target")]
 
 
+def read_brand():
+    """app_name and exe_name, so the workflow is patched with the same names
+    apply_branding.py puts in the source. Two places naming the exe separately
+    is how it drifts."""
+    path = Path(__file__).resolve().parent / BRAND_FILE
+    try:
+        b = json.loads(path.read_text(encoding="utf-8"))
+        return b["app_name"], b["exe_name"]
+    except Exception as exc:
+        raise Fail(f"could not read {path}: {exc}")
+
+
 def plan(lines):
-    """([(start, end, text, label)], [already]) or raise. Touches nothing."""
+    """(new text, [(verb, label)], [already]) or raise. Touches nothing."""
     problems, already = [], []
+    app, exe = read_brand()
     edits = plan_steps(lines, problems, already) + plan_drop(lines, problems, already)
+
+    # Line edits first, in memory, so the replacements below see the same text
+    # that would be written. Back to front so earlier offsets hold; within one
+    # spot the queue order is preserved, which keeps unzip above branding.
+    out = list(lines)
+    for s, e, text, _ in sorted(edits, key=lambda t: t[0], reverse=True):
+        out[s:e] = [text] if text else []
+    merged = "".join(out)
+
+    reps = plan_text(merged, app, exe, problems, already)
     if problems:
         raise Fail("Upstream has moved. NOTHING WAS WRITTEN.\n  " + "\n  ".join(problems))
-    return edits, already
+    for old, new, _ in reps:
+        merged = merged.replace(old, new, 1)
+
+    labels = [("remove" if not t else "add", lab) for _, _, t, lab in edits]
+    labels += [("fix", lab) for _, _, lab in reps]
+    return merged, labels, already
 
 
 def main():
@@ -196,27 +278,25 @@ def main():
         print(f"\n\033[31mFAILED\033[0m\n{WORKFLOW} not found. Run this from a RustDesk checkout.\n",
               file=sys.stderr)
         return 1
-    lines = WORKFLOW.read_text(encoding="utf-8").splitlines(keepends=True)
+    original = WORKFLOW.read_text(encoding="utf-8")
     try:
-        edits, already = plan(lines)
+        merged, labels, already = plan(original.splitlines(keepends=True))
     except Fail as exc:
         print(f"\n\033[31mFAILED\033[0m\n{exc}\n", file=sys.stderr)
         return 1
 
-    # Back to front so earlier offsets hold. Within one spot the queue order is
-    # preserved, which is what keeps unzip above branding (see plan_steps).
-    for s, e, text, _ in sorted(edits, key=lambda t: t[0], reverse=True):
-        lines[s:e] = [text] if text else []
-    if edits and not dry:
-        WORKFLOW.write_text("".join(lines), encoding="utf-8")
+    changed = merged != original
+    if changed and not dry:
+        WORKFLOW.write_text(merged, encoding="utf-8")
 
+    words = {"add": ("would add", "added"), "remove": ("would remove", "removed"),
+             "fix": ("would fix", "fixed")}
     print()
-    for _, e, text, label in edits:
-        verb = ("would add" if dry else "added") if text else ("would remove" if dry else "removed")
-        print(f"  {verb}: {label}")
+    for verb, label in labels:
+        print(f"  {words[verb][0 if dry else 1]}: {label}")
     for label in already:
-        print(f"  = {label} already there")
-    if not edits and not already:
+        print(f"  = {label}")
+    if not labels and not already:
         print("  nothing to do")
     print()
     return 0
