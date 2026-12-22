@@ -27,7 +27,25 @@ STEP_NAME = "Apply BubbleConnect branding"
 BRAND_FILE = "brand.v1.json"
 
 # python3 is not reliably on PATH on GitHub's Windows runners; python is.
-STEP = f"""      - name: {STEP_NAME}
+# GitHub's windows-2022 image stopped shipping unzip. subosito/flutter-action
+# extracts the Flutter SDK with it and, worse, still reports success when it is
+# missing -- so "Install flutter" goes green and `flutter` is simply absent a
+# couple of steps later, where upstream's engine-replacement step dies with
+# "The term 'flutter' is not recognized". Installing it here costs seconds and
+# fixes a failure whose message points nowhere near the cause.
+UNZIP_NAME = "Install unzip (Windows runners no longer ship it)"
+
+# Each step is tracked on its own. A workflow that already has one but not the
+# other -- which is exactly what a fork looks like after the branding step
+# shipped and the unzip fix did not -- must still get the missing one.
+UNZIP_STEP = f"""      - name: {UNZIP_NAME}
+        if: runner.os == 'Windows'
+        shell: bash
+        run: choco install unzip -y --no-progress
+
+"""
+
+BRAND_STEP = f"""      - name: {STEP_NAME}
         shell: bash
         run: |
           PY=python3; command -v "$PY" >/dev/null 2>&1 || PY=python
@@ -42,7 +60,7 @@ class Fail(Exception):
 
 
 def plan(lines):
-    """[(insert_at, job)] or raise. Does not touch anything."""
+    """[(insert_at, text, label)] or raise. Does not touch anything."""
     inserts, problems, already = [], [], []
     for job in JOBS:
         header = f"  {job}:\n"
@@ -50,28 +68,44 @@ def plan(lines):
             problems.append(f"{job}: job not found")
             continue
         start = lines.index(header)
-        # the job ends where the next top-level job begins
         end = next((i for i in range(start + 1, len(lines))
                     if lines[i].startswith("  ") and not lines[i].startswith("   ")
                     and lines[i].rstrip().endswith(":")), len(lines))
         body = lines[start:end]
 
-        if any(STEP_NAME in ln for ln in body):
+        has_unzip = any(UNZIP_NAME in ln for ln in body)
+        has_brand = any(STEP_NAME in ln for ln in body)
+        if has_unzip and has_brand:
             already.append(job)
             continue
 
-        co = next((i for i, ln in enumerate(body)
-                   if ln.strip() == "- name: Checkout source code"), None)
-        if co is None:
-            problems.append(f"{job}: no 'Checkout source code' step")
-            continue
-        # insert after that whole step: the next line at the same indent that starts a step
-        nxt = next((i for i in range(co + 1, len(body))
-                    if body[i].startswith("      - name:")), None)
-        if nxt is None:
-            problems.append(f"{job}: could not find the end of the checkout step")
-            continue
-        inserts.append((start + nxt, job))
+        # Where a step may be inserted: after the checkout step, or, when the
+        # branding step is already there, immediately before it.
+        if has_brand:
+            at = next(i for i, ln in enumerate(body) if STEP_NAME in ln)
+            # back up over the "- name:" line itself
+            while not body[at].startswith("      - name:"):
+                at -= 1
+        else:
+            co = next((i for i, ln in enumerate(body)
+                       if ln.strip() == "- name: Checkout source code"), None)
+            if co is None:
+                problems.append(f"{job}: no 'Checkout source code' step")
+                continue
+            at = next((i for i in range(co + 1, len(body))
+                       if body[i].startswith("      - name:")), None)
+            if at is None:
+                problems.append(f"{job}: could not find the end of the checkout step")
+                continue
+
+        # Order matters: both go in at the same offset, and each insert pushes
+        # the previous one down. Branding is queued first so that unzip, going
+        # in after it, ends up ABOVE it -- and so above "Install flutter",
+        # which is the only placement that works.
+        if not has_brand:
+            inserts.append((start + at, BRAND_STEP, f"{job}: branding"))
+        if not has_unzip:
+            inserts.append((start + at, UNZIP_STEP, f"{job}: unzip"))
 
     if problems:
         raise Fail(
@@ -93,17 +127,19 @@ def main():
         print(f"\n\033[31mFAILED\033[0m\n{exc}\n", file=sys.stderr)
         return 1
 
-    for at, _ in sorted(inserts, reverse=True):   # back to front, so earlier offsets hold
-        lines.insert(at, STEP)
+    # back to front so earlier offsets hold; within one spot, branding first so
+    # that unzip ends up above it
+    for at, text, _ in sorted(inserts, key=lambda t: t[0], reverse=True):
+        lines.insert(at, text)
     if inserts and not dry:
         WORKFLOW.write_text("".join(lines), encoding="utf-8")
 
     verb = "would add" if dry else "added"
     print()
-    for _, job in inserts:
-        print(f"  {verb} the branding step to {job}")
+    for _, _, label in inserts:
+        print(f"  {verb}: {label}")
     for job in already:
-        print(f"  = {job} already has it")
+        print(f"  = {job} already has both steps")
     if not inserts and not already:
         print("  nothing to do")
     print()

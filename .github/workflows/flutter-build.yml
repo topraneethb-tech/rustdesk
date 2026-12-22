@@ -195,6 +195,11 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Install unzip (Windows runners no longer ship it)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: choco install unzip -y --no-progress
+
       - name: Apply BubbleConnect branding
         shell: bash
         run: |
@@ -958,6 +963,11 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           submodules: recursive
+
+      - name: Install unzip (Windows runners no longer ship it)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: choco install unzip -y --no-progress
 
       - name: Apply BubbleConnect branding
         shell: bash
