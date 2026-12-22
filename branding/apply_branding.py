@@ -277,6 +277,17 @@ def edits_for(b):
                 "os.rename('./rustdesk_portable.exe', f'./rustdesk-{version}-install.exe')",
                 "os.rename('./rustdesk_portable.exe', f'./%s-{version}-install.exe')" % exe,
             ),
+            # --- the macOS bundle, by path this time ---
+            # AppInfo.xcconfig renames the bundle, so Flutter emits
+            # <app_name>.app -- and then build.py copies the service binary into
+            # a path that still says RustDesk.app, which no longer exists. The
+            # build gets as far as "Built BubbleConnect.app (64.6MB)" and dies
+            # on the next line. The bundle and the binary inside it are both
+            # PRODUCT_NAME, so both are app_name, not exe_name.
+            (
+                "'cp -rf ../target/release/service ./build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/'",
+                "'cp -rf ../target/release/service ./build/macos/Build/Products/Release/%s.app/Contents/MacOS/'" % app,
+            ),
 ]),
     ]
 

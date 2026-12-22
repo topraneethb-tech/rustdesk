@@ -74,35 +74,57 @@ KEEP_TARGET = "aarch64-apple-darwin"
 # The last two are only reached when signing secrets are set, but a wrong line
 # left in place for later is a trap, so they are fixed too.
 def replacements(app, exe):
+    """(label, anchor, replacement, how many times the anchor must appear).
+
+    The count is part of the contract. Two of the macOS anchors legitimately
+    occur more than once -- the dmg is built in both the unsigned and the
+    signed step -- and "replace them all" without saying how many is how you
+    miss one when upstream adds a third.
+    """
     return [
         ("self-extracting installer's startup exe",
          "python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe",
-         f"python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/{exe}.exe"),
+         f"python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/{exe}.exe", 1),
         ("msi app name",
          "python preprocess.py --arp -d ../../rustdesk\n",
-         f"python preprocess.py --arp -d ../../rustdesk --app-name {app}\n"),
+         f"python preprocess.py --arp -d ../../rustdesk --app-name {app}\n", 1),
         ("msi template exe",
          "mv ./rustdesk-msi-template/rustdesk.exe ./rustdesk-msi-template/RDAPPNAM.exe",
-         f"mv ./rustdesk-msi-template/{exe}.exe ./rustdesk-msi-template/RDAPPNAM.exe"),
+         f"mv ./rustdesk-msi-template/{exe}.exe ./rustdesk-msi-template/RDAPPNAM.exe", 1),
         ("template packer exe",
          "python3 ./generate.py -f ../../rustdesk/ -e rustdesk.exe -l 11",
-         f"python3 ./generate.py -f ../../rustdesk/ -e {exe}.exe -l 11"),
+         f"python3 ./generate.py -f ../../rustdesk/ -e {exe}.exe -l 11", 1),
         ("version-check exe",
          '& ".\\rustdesk\\rustdesk.exe" --version',
-         f'& ".\\rustdesk\\{exe}.exe" --version'),
+         f'& ".\\rustdesk\\{exe}.exe" --version', 1),
+
+        # --- macOS: the bundle is named by PRODUCT_NAME, so app_name, not exe ---
+        # The build already produces <app_name>.app; these are the places that
+        # then go looking for RustDesk.app. The dmg is built twice, unsigned
+        # and signed, which is why the first two counts are not 1.
+        ("macOS dmg icon and hidden extension",
+         '--icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app"',
+         f'--icon "{app}.app" 200 190 --hide-extension "{app}.app"', 2),
+        ("macOS bundle paths",
+         "Release/RustDesk.app",
+         f"Release/{app}.app", 4),
+        ("macOS version-check binary",
+         "/Contents/MacOS/RustDesk --version",
+         f"/Contents/MacOS/{app} --version", 1),
     ]
 
 
 def plan_text(text, app, exe, problems, already):
     """Whole-file replacements. Each anchor must appear exactly once."""
     reps = []
-    for label, old, new in replacements(app, exe):
-        if old not in text and new in text:
+    for label, old, new, want in replacements(app, exe):
+        n = text.count(old)
+        if n == 0 and text.count(new) >= want:
             already.append(f"workflow: {label} already fixed")
             continue
-        n = text.count(old)
-        if n != 1:
-            problems.append(f"workflow: {label}: expected the anchor once, found {n}")
+        if n != want:
+            times = "once" if want == 1 else f"{want} times"
+            problems.append(f"workflow: {label}: expected the anchor {times}, found {n}")
             continue
         reps.append((old, new, f"workflow: {label}"))
     return reps
@@ -265,7 +287,7 @@ def plan(lines):
     if problems:
         raise Fail("Upstream has moved. NOTHING WAS WRITTEN.\n  " + "\n  ".join(problems))
     for old, new, _ in reps:
-        merged = merged.replace(old, new, 1)
+        merged = merged.replace(old, new)
 
     labels = [("remove" if not t else "add", lab) for _, _, t, lab in edits]
     labels += [("fix", lab) for _, _, lab in reps]

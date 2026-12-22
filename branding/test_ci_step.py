@@ -81,9 +81,22 @@ WIN = """          - {
             }
 """
 
+# The macOS anchors, with the multiplicities the real workflow has: the dmg is
+# built twice (unsigned, then signed), so the icon pair appears 2x and the
+# bundle path 4x. Getting these counts wrong is the failure the counts guard.
+MAC_STEPS = """      - name: create unsigned dmg
+        run: |
+          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 x.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
+      - name: Codesign app and create signed dmg
+        run: |
+          codesign ./flutter/build/macos/Build/Products/Release/RustDesk.app \\
+          reported_version="$(./flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/RustDesk --version)"
+          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 y.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
+"""
+
 FULL = ("on: workflow_call\njobs:\n"
         + job("build-for-windows-flutter", WIN) + ANCHOR_STEPS
-        + job("build-for-macOS", INTEL + ARM))
+        + job("build-for-macOS", INTEL + ARM) + MAC_STEPS)
 
 import json
 BRAND = json.loads((KIT / "brand.v1.json").read_text())
@@ -129,6 +142,12 @@ ok("8d template packer exe rewritten", f"-e {EXE}.exe -l 11" in text)
 ok("8e version check exe rewritten", f'.\\rustdesk\\{EXE}.exe" --version' in text)
 ok("8f RDAPPNAM template app-name left alone", "--app-name RDAPPNAM" in text)
 ok("8g no bare rustdesk.exe left", "rustdesk.exe" not in text)
+ok("8h macOS bundle paths rewritten, all four",
+   text.count(f"Release/{APP}.app") == 4 and "RustDesk.app" not in text)
+ok("8i dmg icon and hidden extension rewritten, both times",
+   text.count(f'--icon "{APP}.app" 200 190 --hide-extension "{APP}.app"') == 2)
+ok("8j macOS version-check binary rewritten",
+   f"/Contents/MacOS/{APP} --version" in text)
 
 # --- idempotency ----------------------------------------------------------
 before = wf.read_text()
@@ -189,6 +208,14 @@ mod, wf = load(FULL.replace("-o . -e ../../rustdesk/rustdesk.exe", "-o . -e ../.
 code, out = run(mod)
 ok("22 one moved anchor blocks every other edit too",
    code == 1 and mod.STEP_NAME not in wf.read_text() and "x86_64-apple-darwin" in wf.read_text())
+
+mod, wf = load(FULL.replace(
+    '          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 y.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app\n', "", 1))
+before = wf.read_text()
+code, out = run(mod)
+ok("23 refuses when a repeated anchor's count changes",
+   code == 1 and "expected the anchor 2 times, found 1" in out
+   and wf.read_text() == before)
 
 # --- a refusal must not half-apply ---------------------------------------
 mod, wf = load("on: workflow_call\njobs:\n" + job("build-for-windows-flutter", WIN)
